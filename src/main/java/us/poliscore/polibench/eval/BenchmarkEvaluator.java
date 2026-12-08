@@ -7,7 +7,7 @@ import us.poliscore.polibench.models.ModelResponse;
 import us.poliscore.polibench.models.Pillar;
 import us.poliscore.polibench.models.Task;
 
-/** Grades the seven structural pillars, without requiring unrelated full-report fields. */
+/** Grades structural verdicts and targeted issue scores from the full report. */
 public class BenchmarkEvaluator {
     private static final Pattern TAG = Pattern.compile("<\\s*(PASS|FAIL)\\s*>", Pattern.CASE_INSENSITIVE);
     private static final Pattern ANSI = Pattern.compile("\\u001B\\[[;\\d]*m");
@@ -25,10 +25,17 @@ public class BenchmarkEvaluator {
     public EvaluationOutcome evaluateWithOutcome(Task task, ModelResponse response) {
         if (task.getPillar() == null) throw new IllegalStateException("Task is missing its pillar assignment");
         String expected = task.getExpected().trim().toUpperCase(Locale.ROOT);
-        if (!expected.equals("PASS") && !expected.equals("FAIL"))
-            throw new IllegalStateException("Invalid expected outcome: " + expected);
         if (response.isIncomplete())
             return EvaluationOutcome.failWithError("Generation was incomplete", "Incomplete generation", true);
+        if (task.getPillar() == Pillar.ISSUE_RELEVANCE) {
+            String score = targetIssueScore(task, response);
+            if (score == null)
+                return EvaluationOutcome.failWithError("Missing or invalid issue score", task.getIssue(), true);
+            if (expected.equals(classifyIssueScore(score))) return EvaluationOutcome.pass();
+            return EvaluationOutcome.fail("Expected " + expected + " for " + task.getIssue() + " but got " + score);
+        }
+        if (!expected.equals("PASS") && !expected.equals("FAIL"))
+            throw new IllegalStateException("Invalid expected outcome: " + expected);
         try {
             var outcomes = parse(response.getContent());
             boolean actual = outcomes.get(task.getPillar());
@@ -39,8 +46,32 @@ public class BenchmarkEvaluator {
         }
     }
 
+    public String targetIssueScore(Task task, ModelResponse response) {
+        if (response == null || response.isIncomplete()) return null;
+        var section = Pattern.compile("(?ims)^\\h*(?:#{1,6}\\h*)?Impact Stats:\\h*\\R(.*?)"
+                + "(?=^\\h*(?:#{1,6}\\h*)?(?:Impact Stats|Rating|Casual Report|Short Report):|\\z)")
+                .matcher(normalize(response.getContent()));
+        if (!section.find()) return null;
+        String body = section.group(1);
+        if (section.find()) return null;
+        var row = Pattern.compile("(?im)^\\h*(?:[-•]\\h*)?" + Pattern.quote(task.getIssue())
+                + "\\h*:\\h*(.*?)\\h*$").matcher(body);
+        if (!row.find()) return null;
+        String value = row.group(1).replace('−', '-');
+        if (row.find()) return null;
+        if ("N/A".equalsIgnoreCase(value)) return "N/A";
+        if (!value.matches("[+-]?\\d{1,3}")) return null;
+        int score = Integer.parseInt(value);
+        return Math.abs(score) <= 100 ? Integer.toString(score) : null;
+    }
+
+    private static String classifyIssueScore(String score) {
+        if (score.equals("N/A") || score.equals("0")) return score;
+        return score.startsWith("-") ? "NEGATIVE" : "POSITIVE";
+    }
+
     public Boolean targetVerdict(Task task, ModelResponse response) {
-        if (response == null) return null;
+        if (response == null || task.getPillar() == Pillar.ISSUE_RELEVANCE) return null;
         try { return parse(response.getContent(), task.getPillar()).get(task.getPillar()); }
         catch (IllegalArgumentException e) { return null; }
     }
@@ -90,7 +121,7 @@ public class BenchmarkEvaluator {
         Pillar current = null;
         for (String line : text.split("\\R")) {
             boolean heading = false;
-            for (Pillar pillar : Pillar.values()) {
+            for (Pillar pillar : Pillar.STRUCTURAL) {
                 var match = Pattern.compile("^\\h*(?:#{1,6}\\h*)?(?:[-*]\\h+)?" + (pillar.ordinal() + 1)
                         + "[.)]?\\s*[*_]?" + pillar.getValue() + "[*_]?\\s*:\\s*(.*)$", Pattern.CASE_INSENSITIVE).matcher(line);
                 if (match.matches()) {
@@ -104,7 +135,7 @@ public class BenchmarkEvaluator {
             if (!heading && current != null) bodies.get(current).append('\n').append(line);
         }
         var outcomes = new EnumMap<Pillar, Boolean>(Pillar.class);
-        for (Pillar pillar : Pillar.values()) {
+        for (Pillar pillar : Pillar.STRUCTURAL) {
             if (target != null && pillar != target) continue;
             var body = bodies.get(pillar);
             if (body == null) throw new IllegalArgumentException("Missing pillar: " + pillar.getValue());

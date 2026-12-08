@@ -10,7 +10,11 @@ public enum Pillar {
     BUDGET("Budget"),
     FAIRNESS("Fairness"),
     GOVERNANCE("Governance"),
-    RISK("Risk");
+    RISK("Risk"),
+    ISSUE_RELEVANCE("Issue Relevance");
+
+    public static final java.util.List<Pillar> STRUCTURAL = java.util.List.of(
+            PRECISION, EVIDENCE, FEASIBILITY, BUDGET, FAIRNESS, GOVERNANCE, RISK);
 
     private final String value;
 

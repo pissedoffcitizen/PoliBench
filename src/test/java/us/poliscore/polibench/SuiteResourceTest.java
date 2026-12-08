@@ -22,7 +22,8 @@ class SuiteResourceTest {
             "budget.json",
             "fairness.json",
             "governance.json",
-            "risk.json"
+            "risk.json",
+            "issue-relevance.json"
     };
 
     @Test

@@ -21,4 +21,16 @@ class AppExitCodeTest {
         assertEquals(BenchmarkDefinition.MAX_COMPLETION_TOKENS, description.get("maxCompletionTokens").asInt());
         assertEquals(BenchmarkDefinition.systemPrompt(), description.get("systemPrompt").asText());
     }
+    @Test void defaultMockRunIncludesIssueRelevanceInItsArchive() throws Exception {
+        var output = directory.resolve("default.json");
+        assertEquals(0, new CommandLine(new App()).execute("--model", "mock", "--yes", "--output", output.toString()));
+        var archive = new ObjectMapper().readTree(output.toFile());
+        var results = archive.path("results").get(0).path("pillarScores");
+        assertEquals(8, results.size());
+        var issueResults = results.path("Issue Relevance");
+        assertEquals(18, issueResults.path("totalTasks").asInt());
+        assertEquals(18, issueResults.path("passedTasks").asInt());
+        assertEquals("0", issueResults.path("tasks").get(0).path("actualIssueScore").asText());
+        assertEquals("N/A", issueResults.path("tasks").get(1).path("actualIssueScore").asText());
+    }
 }

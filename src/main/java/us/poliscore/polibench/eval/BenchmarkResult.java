@@ -79,6 +79,10 @@ public class BenchmarkResult {
         private String error;
         private String outcome;
         private Boolean actualVerdict;
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        private String issue;
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        private String actualIssueScore;
         private Boolean judgmentCorrect;
         private boolean structurallyValid;
         private boolean reportComplete;

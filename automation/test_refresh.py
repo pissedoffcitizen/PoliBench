@@ -33,31 +33,40 @@ class RefreshTest(unittest.TestCase):
     def test_empty_final_answer_is_valid_only_as_incomplete_generation(self):
         task = self.archive["results"][0]["pillarScores"]["Precision"]["tasks"][0]
         task.update(response="", outcome="INCOMPLETE_GENERATION")
-        validate_result(self.archive, "openai/test", 7)
+        validate_result(self.archive, "openai/test", len(PILLARS))
         task["outcome"] = "CORRECT"
         with self.assertRaises(ValueError):
-            validate_result(self.archive, "openai/test", 7)
+            validate_result(self.archive, "openai/test", len(PILLARS))
 
-    def test_skips_completed_model_but_runs_changed_benchmark_and_force(self):
-        catalog = empty_catalog()
-        catalog["runs"] = [self.entry]
-        self.assertEqual(plan([self.model], catalog, "version", self.policy, self.description)[0], [])
-        for version, force in [("changed", False), ("version", True)]:
-            self.assertEqual(len(plan([self.model], catalog, version, self.policy, self.description, force)[0]), 1)
+    def test_skips_completed_model_from_an_older_fingerprint_unless_forced(self):
+        catalog = dict(empty_catalog(), benchmarkFingerprint="changed", runs=[self.entry])
+        selected = [self.model["id"]]
+        planned, skipped = plan([self.model], catalog, self.policy, self.description, selected=selected)
+        self.assertEqual(planned, [])
+        self.assertEqual(skipped, [{"modelId": self.model["id"], "reason": "Already completed"}])
+        planned, skipped = plan([self.model], catalog, self.policy, self.description, force=True, selected=selected)
+        self.assertEqual([item["modelId"] for item in planned], selected)
+        self.assertEqual(skipped, [])
+
+    def test_completed_model_does_not_block_a_new_exact_id(self):
+        new_model = dict(self.model, id="openai/test-2")
+        catalog = dict(empty_catalog(), runs=[self.entry])
+        planned, _ = plan([self.model, new_model], catalog, self.policy, self.description)
+        self.assertEqual([item["modelId"] for item in planned], [new_model["id"]])
 
     def test_failed_entry_is_retryable(self):
         entry = dict(self.entry, status="failed")
-        self.assertEqual(len(plan([self.model], {"runs": [entry]}, "version", self.policy, self.description)[0]), 1)
+        self.assertEqual(len(plan([self.model], {"runs": [entry]}, self.policy, self.description)[0]), 1)
 
     def test_filters_and_limits_and_missing_pricing(self):
         free = dict(self.model, id="openai/test:free")
         missing = dict(self.model, id="openai/no-pricing", pricing={})
         pricey = dict(self.model, id="openai/expensive", pricing={"prompt": "1", "completion": "1"})
-        planned, skipped = plan([free, missing, pricey, self.model], empty_catalog(), "version", self.policy, self.description)
+        planned, skipped = plan([free, missing, pricey, self.model], empty_catalog(), self.policy, self.description)
         self.assertEqual([item["modelId"] for item in planned], ["openai/test"])
         self.assertEqual(len(skipped), 2)
         self.policy["maxModelsPerRun"] = 1
-        self.assertEqual(len(plan([self.model, dict(self.model, id="openai/second")], empty_catalog(), "v", self.policy, self.description)[0]), 1)
+        self.assertEqual(len(plan([self.model, dict(self.model, id="openai/second")], empty_catalog(), self.policy, self.description)[0]), 1)
 
     def test_curated_slots_choose_latest_without_specialist_variants(self):
         from refresh import resolve_selectors
@@ -79,13 +88,13 @@ class RefreshTest(unittest.TestCase):
         # An already-completed newest release must not fall back to an older one.
         policy = dict(self.policy, selectors=[selectors[0]])
         catalog = {"runs": [dict(self.entry, modelId=ids[0])]}
-        self.assertEqual(plan(models, catalog, "version", policy, self.description)[0], [])
+        self.assertEqual(plan(models, catalog, policy, self.description)[0], [])
 
     def test_explicit_selection_and_unknown_models(self):
-        self.assertEqual(len(plan([dict(self.model, id="other/test")], empty_catalog(), "v", self.policy,
+        self.assertEqual(len(plan([dict(self.model, id="other/test")], empty_catalog(), self.policy,
                                   self.description, selected=["other/test"])[0]), 1)
         with self.assertRaises(ValueError):
-            plan([], empty_catalog(), "v", self.policy, self.description, selected=["missing"])
+            plan([], empty_catalog(), self.policy, self.description, selected=["missing"])
 
     def test_claude_gemini_policy_discovers_versions_and_skips_specialized_variants(self):
         policy = json.loads(Path(__file__).with_name("claude-gemini.json").read_text())
@@ -95,7 +104,7 @@ class RefreshTest(unittest.TestCase):
                     "google/gemini-example-pro:free", "google/gemini-example-image",
                     "google/gemini-nano-banana-example", "anthropic/claude-sonnet-latest"]
         models = [dict(self.model, id=model_id) for model_id in eligible + excluded]
-        planned, _ = plan(models, empty_catalog(), "v", policy, self.description)
+        planned, _ = plan(models, empty_catalog(), policy, self.description)
         self.assertEqual({item["modelId"] for item in planned}, set(eligible))
 
     def test_cost_reserves_all_completion_tokens_and_rejects_invalid_prices(self):
@@ -105,13 +114,13 @@ class RefreshTest(unittest.TestCase):
                 estimated_cost(dict(self.model, pricing={"prompt": value, "completion": "0"}), self.description)
 
     def test_complete_parse_failures_are_publishable_but_partial_results_are_not(self):
-        validate_result(self.archive, "openai/test", 7)
+        validate_result(self.archive, "openai/test", len(PILLARS))
         partial = copy.deepcopy(self.archive)
         partial["results"][0]["pillarScores"]["Risk"]["tasks"][0]["response"] = None
         with self.assertRaises(ValueError):
-            validate_result(partial, "openai/test", 7)
+            validate_result(partial, "openai/test", len(PILLARS))
         with self.assertRaises(ValueError):
-            validate_result(self.archive, "openai/test", 8)
+            validate_result(self.archive, "openai/test", len(PILLARS) + 1)
 
     def test_catalog_validation_refuses_corruption(self):
         for catalog in [{}, {"schemaVersion": 1, "runs": [self.entry, self.entry]},

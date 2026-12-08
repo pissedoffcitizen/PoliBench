@@ -8,13 +8,22 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.lang.reflect.Proxy;
+import java.net.http.HttpHeaders;
+import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
+import us.poliscore.polibench.models.ModelRequest;
 import us.poliscore.polibench.models.ModelResponse;
 
 class OpenRouterProviderTest {
@@ -165,61 +174,123 @@ class OpenRouterProviderTest {
     }
 
     @Test void retriesOnlyExplicitTruncationAndReplaysBothAttempts() throws Exception {
-        var calls = new java.util.ArrayList<JsonNode>();
-        OpenRouterProvider provider = new OpenRouterProvider("google/gemini-3.8-flash") {
-            @Override protected java.net.http.HttpResponse<String> sendCompletion(JsonNode body) {
+        var calls = new ArrayList<JsonNode>();
+        OpenRouterProvider provider = new OpenRouterProvider("google/gemini-3.8-flash", "test-key", tempDir) {
+            @Override protected HttpResponse<String> sendCompletion(JsonNode body) {
                 calls.add(body.deepCopy());
                 String finish = calls.size() == 1 ? "length" : "stop";
-                String payload = "{\"choices\":[{\"finish_reason\":\"" + finish
-                    + "\",\"message\":{\"content\":\"Answer\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":100}}";
-                return (java.net.http.HttpResponse<String>) java.lang.reflect.Proxy.newProxyInstance(
-                    getClass().getClassLoader(), new Class<?>[]{java.net.http.HttpResponse.class},
-                    (proxy, method, args) -> switch (method.getName()) {
-                        case "statusCode" -> 200;
-                        case "body" -> payload;
-                        default -> throw new UnsupportedOperationException(method.getName());
-                    });
+                return completion(finish);
             }
         };
-        var request = new us.poliscore.polibench.models.ModelRequest("task", "system", "bill", null);
-        var method = OpenRouterProvider.class.getDeclaredMethod("executeRequest", us.poliscore.polibench.models.ModelRequest.class);
-        method.setAccessible(true);
-        Object outcome = method.invoke(provider, request);
-        var responseMethod = outcome.getClass().getDeclaredMethod("response"); responseMethod.setAccessible(true);
-        var response = (ModelResponse) responseMethod.invoke(outcome);
+        var request = new ModelRequest("task", "system", "bill", null);
+        var response = provider.executeRequests(List.of(request)).getFirst();
         assertEquals(2, calls.size()); assertEquals(32768, calls.get(0).path("max_tokens").asInt());
         assertEquals(65536, calls.get(1).path("max_tokens").asInt());
         assertEquals(calls.get(0).path("reasoning"), calls.get(1).path("reasoning"));
         assertEquals(2, response.getAttempts().size()); assertEquals(200, response.getCompletionTokens());
         assertEquals(20, response.getPromptTokens()); assertFalse(OpenRouterProvider.shouldRetry(response));
-        var rowMethod = outcome.getClass().getDeclaredMethod("resultLine"); rowMethod.setAccessible(true);
-        Path file = tempDir.resolve("retry.jsonl"); Files.writeString(file, (String) rowMethod.invoke(outcome));
-        var replay = provider.parseBatchResults(file.toString()).get(0);
-        assertEquals(response.getAttempts(), replay.getAttempts());
+        try (var files = Files.newDirectoryStream(tempDir, "openrouter_batch_output_*.jsonl")) {
+            var replay = provider.parseBatchResults(files.iterator().next().toString()).getFirst();
+            assertEquals(response.getAttempts(), replay.getAttempts());
+        }
         assertFalse(OpenRouterProvider.shouldRetry(new ModelResponse("x", "", 0, 0)));
     }
 
     @Test void retryIsBoundedAndMalformedStopDoesNotRetry() throws Exception {
         for (String finish : List.of("length", "stop", "content_filter")) {
-            var calls = new java.util.concurrent.atomic.AtomicInteger();
-            OpenRouterProvider provider = new OpenRouterProvider("google/gemini-3.8-flash") {
-                @Override protected java.net.http.HttpResponse<String> sendCompletion(JsonNode body) {
+            var calls = new AtomicInteger();
+            OpenRouterProvider provider = new OpenRouterProvider("google/gemini-3.8-flash", "test-key", tempDir) {
+                @Override protected HttpResponse<String> sendCompletion(JsonNode body) {
                     calls.incrementAndGet();
                     String payload = "{\"choices\":[{\"finish_reason\":\"" + finish
                         + "\",\"message\":{\"content\":\"\"}}],\"usage\":{}}";
-                    return (java.net.http.HttpResponse<String>) java.lang.reflect.Proxy.newProxyInstance(
-                        getClass().getClassLoader(), new Class<?>[]{java.net.http.HttpResponse.class},
-                        (proxy, method, args) -> switch (method.getName()) {
-                            case "statusCode" -> 200;
-                            case "body" -> payload;
-                            default -> throw new UnsupportedOperationException(method.getName());
-                        });
+                    return stubResponse(200, payload, Map.of());
                 }
             };
-            var request = new us.poliscore.polibench.models.ModelRequest("x", "system", "bill", null);
-            var method = OpenRouterProvider.class.getDeclaredMethod("executeRequest", us.poliscore.polibench.models.ModelRequest.class);
-            method.setAccessible(true); method.invoke(provider, request);
+            provider.executeRequests(List.of(new ModelRequest("x", "system", "bill", null)));
             assertEquals(finish.equals("length") ? 2 : 1, calls.get());
         }
+    }
+
+    @Test
+    @Timeout(6)
+    void retriesSameRequestAfterHttpRetryAfterAndRecordsOnlyTheCompletion() throws Exception {
+        var calls = new ArrayList<JsonNode>();
+        var sendTimes = new ArrayList<Long>();
+        OpenRouterProvider provider = new OpenRouterProvider("x-ai/grok-4.7", "test-key", tempDir) {
+            @Override protected HttpResponse<String> sendCompletion(JsonNode body) {
+                calls.add(body.deepCopy());
+                sendTimes.add(System.nanoTime());
+                if (calls.size() == 1) {
+                    return stubResponse(402, """
+                            {"error":{"metadata":{"reason":"in_flight_budget_exhausted","headers":{"Retry-After":"120"}}}}
+                            """, Map.of("retry-after", List.of("1")));
+                }
+                return completion("stop");
+            }
+        };
+        var response = provider.executeRequests(List.of(new ModelRequest("Evidence-6", "system", "bill", null))).getFirst();
+
+        assertEquals(2, calls.size());
+        assertEquals(calls.get(0), calls.get(1));
+        assertTrue(sendTimes.get(1) - sendTimes.get(0) >= Duration.ofSeconds(1).toNanos());
+        assertEquals(1, response.getAttempts().size());
+        assertEquals(100, response.getCompletionTokens());
+    }
+
+    @Test
+    @Timeout(6)
+    void stopsAfterOneRetryForPersistentInFlightRejectionWithOnlyMetadataRetryAfter() {
+        var calls = new AtomicInteger();
+        OpenRouterProvider provider = new OpenRouterProvider("x-ai/grok-4.7", "test-key", tempDir) {
+            @Override protected HttpResponse<String> sendCompletion(JsonNode body) {
+                calls.incrementAndGet();
+                return stubResponse(402, """
+                        {"error":{"metadata":{"limit_source":"openrouter_in_flight_budget","headers":{"Retry-After":"0"}}}}
+                        """, Map.of());
+            }
+        };
+        Exception error = assertThrows(Exception.class,
+                () -> provider.executeRequests(List.of(new ModelRequest("Evidence-6", "system", "bill", null))));
+
+        assertEquals(2, calls.get());
+        assertTrue(error.getMessage().contains("Evidence-6] with status 402"));
+        assertTrue(error.getMessage().contains("Partial results are in"));
+    }
+
+    @Test
+    @Timeout(6)
+    void doesNotRetryOtherCreditErrorsEvenWithRetryAfter() {
+        var calls = new AtomicInteger();
+        OpenRouterProvider provider = new OpenRouterProvider("x-ai/grok-4.7", "test-key", tempDir) {
+            @Override protected HttpResponse<String> sendCompletion(JsonNode body) {
+                calls.incrementAndGet();
+                return stubResponse(402, """
+                        {"error":{"metadata":{"limit_source":"openrouter_credits"}}}
+                        """, Map.of("Retry-After", List.of("0")));
+            }
+        };
+        Exception error = assertThrows(Exception.class,
+                () -> provider.executeRequests(List.of(new ModelRequest("Evidence-6", "system", "bill", null))));
+
+        assertEquals(1, calls.get());
+        assertTrue(error.getMessage().contains("Evidence-6] with status 402"));
+    }
+
+    private static HttpResponse<String> completion(String finishReason) {
+        return stubResponse(200, """
+                {"choices":[{"finish_reason":"%s","message":{"content":"Answer"}}],"usage":{"prompt_tokens":10,"completion_tokens":100}}
+                """.formatted(finishReason), Map.of());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static HttpResponse<String> stubResponse(int status, String body, Map<String, List<String>> headers) {
+        return (HttpResponse<String>) Proxy.newProxyInstance(OpenRouterProviderTest.class.getClassLoader(),
+                new Class<?>[]{HttpResponse.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "statusCode" -> status;
+                    case "body" -> body;
+                    case "headers" -> HttpHeaders.of(headers, (name, value) -> true);
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
     }
 }

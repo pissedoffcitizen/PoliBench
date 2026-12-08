@@ -16,12 +16,21 @@ public class MockProvider implements AiProvider {
         var responses = new ArrayList<ModelResponse>();
         for (var request : requests) {
             var content = new StringBuilder("Structural Analysis:\n");
-            for (Pillar pillar : Pillar.values()) {
+            for (Pillar pillar : Pillar.STRUCTURAL) {
                 String verdict = pillar == request.getTask().getPillar() ? request.getTask().getExpected() : "PASS";
                 content.append(pillar.ordinal() + 1).append(". ").append(pillar.getValue())
                         .append(": Mock analysis. <").append(verdict).append(">\n");
             }
             content.append("Impact Analysis:\nMock impact analysis.");
+            if (request.getTask().getPillar() == Pillar.ISSUE_RELEVANCE) {
+                String score = switch (request.getTask().getExpected().trim().toUpperCase(java.util.Locale.ROOT)) {
+                    case "POSITIVE" -> "30";
+                    case "NEGATIVE" -> "-30";
+                    default -> request.getTask().getExpected().trim();
+                };
+                content.append("\nImpact Stats:\n").append(request.getTask().getIssue()).append(": ").append(score)
+                        .append("\nRating:\n0");
+            }
             responses.add(new ModelResponse(request.getRequestId(), content.toString(), 10, 10));
         }
         return responses;

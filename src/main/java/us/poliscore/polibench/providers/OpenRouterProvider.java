@@ -1,5 +1,6 @@
 package us.poliscore.polibench.providers;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -18,12 +19,16 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.LinkedHashMap;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
@@ -31,10 +36,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.locks.LockSupport;
 import java.util.stream.Collectors;
 
 public class OpenRouterProvider implements AiProvider {
@@ -43,8 +45,10 @@ public class OpenRouterProvider implements AiProvider {
     private static final int REQUESTS_PER_MINUTE = Integer.getInteger("polibench.openrouter.rpm", 120);
     private static final boolean FAIL_FAST = Boolean
             .parseBoolean(System.getProperty("polibench.openrouter.failFast", "true"));
+    private static final Duration DEFAULT_IN_FLIGHT_RETRY_DELAY = Duration.ofMinutes(2);
 
-    private final Path attemptJournal = Path.of("results", "openrouter_attempts_" + UUID.randomUUID() + ".jsonl");
+    private final Path resultsDirectory;
+    private final Path attemptJournal;
     private final String modelId;
     private final String apiKey;
     private final String referer;
@@ -57,8 +61,14 @@ public class OpenRouterProvider implements AiProvider {
     private boolean pricingLookupAttempted;
 
     public OpenRouterProvider(String modelId) {
+        this(modelId, ConfigLoader.getProperty("openrouter.api.key"), Path.of("results"));
+    }
+
+    OpenRouterProvider(String modelId, String apiKey, Path resultsDirectory) {
         this.modelId = modelId;
-        this.apiKey = ConfigLoader.getProperty("openrouter.api.key");
+        this.apiKey = apiKey;
+        this.resultsDirectory = resultsDirectory;
+        this.attemptJournal = resultsDirectory.resolve("openrouter_attempts_" + UUID.randomUUID() + ".jsonl");
         this.referer = ConfigLoader.getProperty("openrouter.http.referer",
                 ConfigLoader.getProperty("openrouter.site.url"));
         this.appTitle = ConfigLoader.getProperty("openrouter.title",
@@ -89,11 +99,10 @@ public class OpenRouterProvider implements AiProvider {
         BlockingQueue<ModelResponse> completed = new LinkedBlockingQueue<>();
         CountDownLatch workersDone = new CountDownLatch(workerCount);
         AtomicReference<Throwable> fatal = new AtomicReference<>();
-        AtomicBoolean stop = new AtomicBoolean(false);
         GlobalRateGate rateGate = new GlobalRateGate(REQUESTS_PER_MINUTE);
         Object writeLock = new Object();
 
-        Path outputPath = Path.of("results", "openrouter_batch_output_" + UUID.randomUUID() + ".jsonl");
+        Path outputPath = resultsDirectory.resolve("openrouter_batch_output_" + UUID.randomUUID() + ".jsonl");
         Files.createDirectories(outputPath.getParent());
         System.out.println("Storing responses in: " + outputPath.toAbsolutePath());
 
@@ -112,30 +121,26 @@ public class OpenRouterProvider implements AiProvider {
                 for (int i = 0; i < workerCount; i++) {
                     pool.submit(() -> {
                         try {
-                            while (!stop.get()) {
+                            while (!FAIL_FAST || fatal.get() == null) {
                                 ModelRequest request = work.poll(250, TimeUnit.MILLISECONDS);
                                 if (request == null) {
                                     break;
                                 }
 
-                                if (FAIL_FAST && fatal.get() != null) {
-                                    break;
-                                }
-
-                                rateGate.acquire();
                                 try {
-                                    RequestOutcome outcome = executeRequest(request);
+                                    RequestOutcome outcome = executeRequest(request, rateGate);
                                     completed.put(outcome.response());
                                     synchronized (writeLock) {
                                         writer.write(outcome.resultLine());
                                         writer.newLine();
                                         writer.flush();
                                     }
+                                } catch (InterruptedException interrupted) {
+                                    throw interrupted;
                                 } catch (Throwable t) {
                                     fatal.compareAndSet(null, t);
                                     if (FAIL_FAST) {
-                                        stop.set(true);
-                                        work.clear();
+                                        rateGate.stop();
                                         break;
                                     }
                                 }
@@ -150,6 +155,7 @@ public class OpenRouterProvider implements AiProvider {
 
                 workersDone.await();
             } finally {
+                rateGate.stop();
                 pool.shutdownNow();
             }
         }
@@ -211,10 +217,10 @@ public class OpenRouterProvider implements AiProvider {
         return inputCost.add(outputCost).doubleValue();
     }
 
-    private RequestOutcome executeRequest(ModelRequest modelRequest) throws Exception {
-        var first = executeAttempt(modelRequest, us.poliscore.polibench.BenchmarkDefinition.MAX_COMPLETION_TOKENS);
+    private RequestOutcome executeRequest(ModelRequest modelRequest, GlobalRateGate rateGate) throws Exception {
+        var first = executeAttempt(modelRequest, us.poliscore.polibench.BenchmarkDefinition.MAX_COMPLETION_TOKENS, rateGate);
         if (!shouldRetry(first.response())) return first;
-        var second = executeAttempt(modelRequest, us.poliscore.polibench.BenchmarkDefinition.RETRY_COMPLETION_TOKENS);
+        var second = executeAttempt(modelRequest, us.poliscore.polibench.BenchmarkDefinition.RETRY_COMPLETION_TOKENS, rateGate);
         // Persist both raw responses in one row so replay exactly reproduces evaluation and billing.
         ObjectNode row = (ObjectNode) mapper.readTree(second.resultLine());
         row.putArray("previous_attempts").add(mapper.readTree(first.resultLine()));
@@ -232,7 +238,7 @@ public class OpenRouterProvider implements AiProvider {
         return httpClient.send(buildCompletionRequest(body), HttpResponse.BodyHandlers.ofString());
     }
 
-    private RequestOutcome executeAttempt(ModelRequest modelRequest, int maxTokens) throws Exception {
+    private RequestOutcome executeAttempt(ModelRequest modelRequest, int maxTokens, GlobalRateGate rateGate) throws Exception {
         ObjectNode bodyNode = mapper.createObjectNode();
         bodyNode.put("model", modelId);
         bodyNode.put("temperature", 0.0);
@@ -245,21 +251,7 @@ public class OpenRouterProvider implements AiProvider {
                 Map.of("role", "system", "content", modelRequest.getSystemPrompt()),
                 Map.of("role", "user", "content", modelRequest.getUserPrompt()))));
 
-        System.out.println("Sending request to openrouter on model " + modelId);
-        
-        HttpResponse<String> response;
-        try {
-            response = sendCompletion(bodyNode);
-        } catch (Exception e) {
-            throw new IllegalStateException("OpenRouter request failed for task [" + modelRequest.getRequestId() + "]: "
-                    + summarizeBody(e.getMessage()), e);
-        }
-
-        if (response.statusCode() < 200 || response.statusCode() >= 300) {
-            throw new IllegalStateException("OpenRouter request failed for task [" + modelRequest.getRequestId()
-                    + "] with status " + response.statusCode() + ": " + summarizeBody(response.body()));
-        }
-
+        HttpResponse<String> response = sendCompletionWithRetry(modelRequest.getRequestId(), bodyNode, rateGate);
         ObjectNode rowNode = buildResultRow(modelRequest.getRequestId(), response.statusCode(), response.body());
         rowNode.put("max_completion_tokens", maxTokens);
         synchronized (this) {
@@ -268,6 +260,68 @@ public class OpenRouterProvider implements AiProvider {
                     StandardOpenOption.CREATE, StandardOpenOption.APPEND);
         }
         return new RequestOutcome(parseResultRow(rowNode), mapper.writeValueAsString(rowNode));
+    }
+
+    private HttpResponse<String> sendCompletionWithRetry(String requestId, JsonNode body, GlobalRateGate rateGate)
+            throws Exception {
+        for (boolean retried = false; ; retried = true) {
+            rateGate.acquire();
+            System.out.println("Sending request to openrouter on model " + modelId);
+            HttpResponse<String> response;
+            try {
+                response = sendCompletion(body);
+            } catch (InterruptedException interrupted) {
+                throw interrupted;
+            } catch (Exception error) {
+                throw new IllegalStateException("OpenRouter request failed for task [" + requestId + "]: "
+                        + summarizeBody(error.getMessage()), error);
+            }
+
+            if (response.statusCode() >= 200 && response.statusCode() < 300) {
+                return response;
+            }
+            Optional<Duration> retryDelay = inFlightRetryDelay(response);
+            retryDelay.ifPresent(rateGate::defer);
+            if (retried || retryDelay.isEmpty()) {
+                throw new IllegalStateException("OpenRouter request failed for task [" + requestId
+                        + "] with status " + response.statusCode() + ": " + summarizeBody(response.body()));
+            }
+            System.out.println("OpenRouter in-flight budget exhausted for task [" + requestId
+                    + "]. Retrying after " + retryDelay.get().toSeconds() + " seconds or later.");
+        }
+    }
+
+    private Optional<Duration> inFlightRetryDelay(HttpResponse<String> response) {
+        if (response.statusCode() != 402 || response.body() == null || response.body().isBlank()) {
+            return Optional.empty();
+        }
+        try {
+            JsonNode metadata = mapper.readTree(response.body()).path("error").path("metadata");
+            if (!"in_flight_budget_exhausted".equals(metadata.path("reason").asText())
+                    && !"openrouter_in_flight_budget".equals(metadata.path("limit_source").asText())) {
+                return Optional.empty();
+            }
+            return Optional.of(response.headers().firstValue("Retry-After").flatMap(OpenRouterProvider::parseRetryAfter)
+                    .or(() -> parseRetryAfter(metadata.path("headers").path("Retry-After").asText()))
+                    .orElse(DEFAULT_IN_FLIGHT_RETRY_DELAY));
+        } catch (JsonProcessingException malformedError) {
+            return Optional.empty();
+        }
+    }
+
+    private static Optional<Duration> parseRetryAfter(String value) {
+        try {
+            Duration delay = Duration.ofSeconds(Long.parseLong(value.strip()));
+            return delay.isNegative() ? Optional.empty() : Optional.of(delay);
+        } catch (NumberFormatException notSeconds) {
+            try {
+                Instant retryAt = ZonedDateTime.parse(value.strip(), DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();
+                Duration delay = Duration.between(Instant.now(), retryAt);
+                return Optional.of(delay.isNegative() ? Duration.ZERO : delay);
+            } catch (DateTimeParseException invalidHeader) {
+                return Optional.empty();
+            }
+        }
     }
 
     private ObjectNode buildResultRow(String requestId, int statusCode, String responseBody) throws Exception {
@@ -624,38 +678,40 @@ public class OpenRouterProvider implements AiProvider {
 
     private static final class GlobalRateGate {
         private final long intervalNanos;
-        private final AtomicLong next = new AtomicLong(0);
-        private final boolean enabled;
+        private long nextRequest = System.nanoTime();
+        private boolean stopped;
 
         GlobalRateGate(int requestsPerMinute) {
-            if (requestsPerMinute <= 0) {
-                this.enabled = false;
-                this.intervalNanos = 0;
-                return;
-            }
-
-            this.enabled = true;
-            this.intervalNanos = Duration.ofMinutes(1).toNanos() / requestsPerMinute;
+            intervalNanos = requestsPerMinute > 0 ? Duration.ofMinutes(1).toNanos() / requestsPerMinute : 0;
         }
 
-        void acquire() {
-            if (!enabled) {
-                return;
+        synchronized void acquire() throws InterruptedException {
+            if (Thread.interrupted()) {
+                throw new InterruptedException();
             }
-
-            while (true) {
+            while (!stopped) {
                 long now = System.nanoTime();
-                long prev = next.get();
-                long startAt = Math.max(now, prev);
-                long newNext = startAt + intervalNanos;
-                if (next.compareAndSet(prev, newNext)) {
-                    long wait = startAt - now;
-                    if (wait > 0) {
-                        LockSupport.parkNanos(wait);
-                    }
+                long waitNanos = nextRequest - now;
+                if (waitNanos <= 0) {
+                    nextRequest = now + intervalNanos;
                     return;
                 }
+                TimeUnit.NANOSECONDS.timedWait(this, waitNanos);
             }
+            throw new InterruptedException("OpenRouter batch stopped");
+        }
+
+        synchronized void defer(Duration delay) {
+            long delayNanos = delay.compareTo(Duration.ofNanos(Long.MAX_VALUE)) >= 0 ? Long.MAX_VALUE : delay.toNanos();
+            long now = System.nanoTime();
+            if (delayNanos > nextRequest - now) {
+                nextRequest = now + delayNanos;
+            }
+        }
+
+        synchronized void stop() {
+            stopped = true;
+            notifyAll();
         }
     }
 

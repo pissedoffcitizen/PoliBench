@@ -7,7 +7,7 @@ import us.poliscore.polibench.models.*;
 class BenchmarkEvaluatorTest {
     private String response() {
         var text = new StringBuilder("**Structural Analysis:**\n");
-        for (var pillar : Pillar.values()) text.append("**").append(pillar.ordinal() + 1).append(". ")
+        for (var pillar : Pillar.STRUCTURAL) text.append("**").append(pillar.ordinal() + 1).append(". ")
                 .append(pillar.getValue()).append(":** Analysis. <PASS>\n");
         return text.append("Impact Analysis:\nUnrelated <FAIL> token.").toString();
     }
@@ -71,5 +71,25 @@ class BenchmarkEvaluatorTest {
         var evaluator = new BenchmarkEvaluator();
         assertTrue(evaluator.reportComplete(new ModelResponse("task", text, 1, 1)));
         assertFalse(evaluator.reportComplete(new ModelResponse("task", text.replace("Bill Title: Title", "Bill Title:"), 1, 1)));
+    }
+    @Test void gradesRawIssueScoresAndDistinguishesConfusionFromInvalidOutput() {
+        var task = task();
+        task.setPillar(Pillar.ISSUE_RELEVANCE);
+        task.setIssue("Healthcare");
+        task.setExpected("0");
+        var evaluator = new BenchmarkEvaluator();
+        var neutral = new ModelResponse("task", "**Impact Stats:**\nHealthcare: 0\nRating:\n10", 1, 1);
+        var unrelated = new ModelResponse("task", "Impact Stats:\nHealthcare: N/A\nRating:\n0", 1, 1);
+        assertTrue(evaluator.evaluate(task, neutral));
+        var wrong = evaluator.evaluateWithOutcome(task, unrelated);
+        assertFalse(wrong.passed());
+        assertFalse(wrong.parseFailure());
+        task.setExpected("N/A");
+        assertTrue(evaluator.evaluate(task, unrelated));
+        assertFalse(evaluator.evaluate(task, neutral));
+        for (String body : new String[] {"Healthcare: 0\nHealthcare: N/A", "Healthcare: 101", "Housing: 0"}) {
+            var invalid = new ModelResponse("task", "Impact Stats:\n" + body + "\nRating:\n0", 1, 1);
+            assertTrue(evaluator.evaluateWithOutcome(task, invalid).parseFailure());
+        }
     }
 }

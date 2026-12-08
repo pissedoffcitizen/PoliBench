@@ -16,7 +16,7 @@ import urllib.request
 import uuid
 import zipfile
 
-PILLARS = ("Precision", "Evidence", "Feasibility", "Budget", "Fairness", "Governance", "Risk")
+PILLARS = ("Precision", "Evidence", "Feasibility", "Budget", "Fairness", "Governance", "Risk", "Issue Relevance")
 
 
 def fingerprint(jar):
@@ -90,11 +90,10 @@ def resolve_selectors(models, selectors):
     return list(dict.fromkeys(resolved))
 
 
-def plan(models, catalog, version, policy, description, force=False, selected=None):
+def plan(models, catalog, policy, description, force=False, selected=None):
     if selected is None and "selectors" in policy:
         selected = resolve_selectors(models, policy["selectors"])
-    tested = {run["modelId"] for run in catalog["runs"]
-              if run["benchmarkFingerprint"] == version and run.get("status") == "complete"}
+    completed_models = {run["modelId"] for run in catalog["runs"] if run.get("status") == "complete"}
     candidates, skipped, unavailable = [], [], set(selected or [])
     for model in models:
         model_id = model["id"]
@@ -104,7 +103,10 @@ def plan(models, catalog, version, policy, description, force=False, selected=No
         else:
             eligible = (any(fnmatch.fnmatchcase(model_id, pattern) for pattern in policy["include"])
                         and not any(fnmatch.fnmatchcase(model_id, pattern) for pattern in policy["exclude"]))
-        if not eligible or model_id in tested and not force:
+        if not eligible:
+            continue
+        if model_id in completed_models and not force:
+            skipped.append({"modelId": model_id, "reason": "Already completed"})
             continue
         architecture = model.get("architecture", {})
         if "text" not in architecture.get("output_modalities", []) or "text" not in architecture.get("input_modalities", []):
@@ -142,7 +144,7 @@ def validate_result(archive, model_id, task_count):
         raise ValueError("Missing result provenance")
     scores = result.get("pillarScores", {})
     if set(scores) != set(PILLARS):
-        raise ValueError("Result does not cover all seven pillars")
+        raise ValueError("Result does not cover all bundled suites")
     total = 0
     ids = set()
     for score in scores.values():
@@ -241,7 +243,7 @@ def main():
     parser.add_argument("--local-store", type=Path, help="Offline mock run; no external calls")
     parser.add_argument("--work-dir", type=Path, default=Path("results/automation"))
     parser.add_argument("--dry-run", action="store_true", help="Plan only, no model requests or writes to storage")
-    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--force", action="store_true", help="Rerun selected models with completed results")
     parser.add_argument("--models", help="Comma-separated exact IDs; overrides discovery filters")
     parser.add_argument("--max-models", type=int, help="Positive model-count override (defaults to policy)")
     args = parser.parse_args()
@@ -277,7 +279,7 @@ def main():
             models = json.load(response)["data"]
     catalog, _ = store.read()
     selected = [model.strip() for model in args.models.split(",") if model.strip()] if args.models else None
-    planned, skipped = plan(models, catalog, version, policy, description, args.force, selected)
+    planned, skipped = plan(models, catalog, policy, description, args.force, selected)
     summary = {"benchmarkFingerprint": version, "planned": planned, "skipped": skipped,
                "completed": [], "failed": [], "dryRun": args.dry_run}
     summary_path = args.work_dir / "summary.json"
@@ -289,8 +291,8 @@ def main():
             run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex
             output = (args.work_dir / (run_id + ".json")).resolve()
             try:
-                # No whole-process retries. The runner retries explicit truncation once within the reserved cost.
-                subprocess.run(["java", "-Dpolibench.openrouter.threads=4", "-Dpolibench.openrouter.rpm=60",
+                # Keep simultaneous credit reservations low. The runner handles individual request retries.
+                subprocess.run(["java", "-Dpolibench.openrouter.threads=2", "-Dpolibench.openrouter.rpm=60",
                                 "-jar", str(args.jar), "--model", model_id, "--yes", "--output", str(output)],
                                check=True, timeout=policy["modelTimeoutSeconds"])
                 archive = validate_result(json.loads(output.read_text()), model_id, description["taskCount"])

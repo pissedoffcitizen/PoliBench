@@ -39,7 +39,9 @@ Each suite contains one or more benchmark tasks. For each task, PoliBench:
 4. Grades the target structural pillar against its expected `<PASS>` or `<FAIL>` verdict.
 5. Aggregates results into pillar scores.
 
-Each task declares an expected outcome for one pillar. The evaluator isolates the Structural Analysis section, requires all seven numbered pillars with analysis text and a `<PASS>` or `<FAIL>` verdict, and compares the target pillar to the expected outcome. It accepts markdown headings and uses the last verdict within each pillar. Unrelated report fields are not graded.
+Each structural task declares an expected outcome for one pillar. The evaluator isolates the Structural Analysis section, requires all seven numbered pillars with analysis text and a `<PASS>` or `<FAIL>` verdict, and compares the target pillar to the expected outcome. It accepts markdown headings and uses the last verdict within each pillar. Unrelated report fields are not graded.
+
+The default run also includes 18 Issue Relevance cases across six policy areas. These cases grade the targeted row in the raw Impact Stats section. They test whether a model uses `0` for a relevant issue with no predicted effect, `N/A` for an unrelated issue, and the correct sign when the bill changes the baseline. The results include the target issue and the value returned by the model.
 
 ## Project Layout
 
@@ -224,7 +226,7 @@ The current implementation is intentionally narrow:
 
 - The current set of tests are small and may not be entirely comprehensive. Submission of additional tests (via pull requests) from the community would be greatly appreciated!
 - There is some ambiguity in the grading of some of the current tests. This is becoming apparent as more recent models might be "outsmarting" the benchmark.
-- A response must include all seven structural pillars and their verdicts to be parseable.
+- Structural tasks require all seven structural pillars and verdicts. Issue Relevance tasks require one valid score for the target issue in Impact Stats.
 - The versioned benchmark prompt is maintained in this repository; changes in the separate PoliScore repository must be adopted explicitly.
 
 ## Automated results
@@ -246,8 +248,9 @@ release families, with catalog creation time selecting dated revisions. Grok use
 catalog creation time because its numbering is not decimal-ordered (4.20 predates
 4.7). Full-ID matching excludes Pro upgrades of GPT, Claude Opus/Fable, batch,
 free, image, heavy, multi-agent and experimental variants. A missing slot fails
-planning explicitly instead of silently substituting another tier. Completed
-latest releases are skipped without falling back to older releases.
+planning explicitly instead of silently substituting another tier. A completed
+result for the exact model ID satisfies future refreshes across benchmark
+fingerprints. Use `--force` to rerun that ID explicitly.
 
 The existing $25 budget and updated 11-model count limit remain; plan diagnostics
 identify model-count and budget skips separately. Explicit manual `--models`

@@ -51,7 +51,8 @@ public class App implements java.util.concurrent.Callable<Integer> {
             "budget.json",
             "fairness.json",
             "governance.json",
-            "risk.json"
+            "risk.json",
+            "issue-relevance.json"
     };
 
     @Option(names = { "-m",
@@ -183,8 +184,11 @@ public class App implements java.util.concurrent.Callable<Integer> {
                         : task.getId();
                 if (context.requests.stream().anyMatch(request -> request.getRequestId().equals(requestId)))
                     throw new IllegalArgumentException("Duplicate task ID: " + requestId);
+                boolean issueTask = task.getPillar() == Pillar.ISSUE_RELEVANCE;
+                var expectedValues = issueTask ? List.of("0", "N/A", "POSITIVE", "NEGATIVE") : List.of("PASS", "FAIL");
                 if (task.getBillText() == null || task.getBillText().isBlank() || task.getExpected() == null
-                        || !List.of("PASS", "FAIL").contains(task.getExpected().trim().toUpperCase()))
+                        || !expectedValues.contains(task.getExpected().trim().toUpperCase(java.util.Locale.ROOT))
+                        || (issueTask && (task.getIssue() == null || task.getIssue().isBlank())))
                     throw new IllegalArgumentException("Invalid benchmark task: " + requestId);
                 task.setId(requestId);
 
@@ -316,11 +320,17 @@ public class App implements java.util.concurrent.Callable<Integer> {
                             passed,
                             error);
                     Boolean verdict = evaluator.targetVerdict(task, resp);
-                    Boolean judgmentCorrect = verdict == null ? null : verdict == task.getExpected().trim().equalsIgnoreCase("PASS");
+                    boolean issueTask = pillar == Pillar.ISSUE_RELEVANCE;
+                    String issueScore = issueTask ? evaluator.targetIssueScore(task, resp) : null;
+                    Boolean judgmentCorrect = null;
+                    if (issueTask && issueScore != null) judgmentCorrect = passed;
+                    if (verdict != null) judgmentCorrect = verdict == task.getExpected().trim().equalsIgnoreCase("PASS");
+                    taskResult.setIssue(task.getIssue());
+                    taskResult.setActualIssueScore(issueScore);
                     boolean structural = evaluator.structurallyValid(resp);
                     boolean complete = evaluator.reportComplete(resp);
                     String outcome = resp == null ? "MISSING_RESPONSE" : resp.isIncomplete() ? "INCOMPLETE_GENERATION"
-                            : !structural ? "INVALID_FORMAT" : !passed ? "WRONG_VERDICT" : "CORRECT";
+                            : (issueTask ? issueScore == null : !structural) ? "INVALID_FORMAT" : !passed ? "WRONG_VERDICT" : "CORRECT";
                     taskResult.setOutcome(outcome);
                     taskResult.setActualVerdict(verdict);
                     taskResult.setJudgmentCorrect(judgmentCorrect);
@@ -329,7 +339,7 @@ public class App implements java.util.concurrent.Callable<Integer> {
                     taskResult.setAttempts(resp == null ? List.of() : resp.getAttempts());
                     pillarResult.getTasks().add(taskResult);
                     metrics.setTotalTasks(metrics.getTotalTasks() + 1);
-                    if (verdict != null) metrics.setReadableJudgments(metrics.getReadableJudgments() + 1);
+                    if (judgmentCorrect != null) metrics.setReadableJudgments(metrics.getReadableJudgments() + 1);
                     if (Boolean.TRUE.equals(judgmentCorrect)) metrics.setCorrectJudgments(metrics.getCorrectJudgments() + 1);
                     if (structural) metrics.setStructurallyValidResponses(metrics.getStructurallyValidResponses() + 1);
                     if (complete) metrics.setCompleteReports(metrics.getCompleteReports() + 1);
@@ -563,6 +573,7 @@ public class App implements java.util.concurrent.Callable<Integer> {
                 row.put("modelId", modelId);
                 row.put("pillar", task.getPillar() != null ? task.getPillar().getValue() : null);
                 row.put("expected", task.getExpected());
+                if (task.getIssue() != null) row.put("issue", task.getIssue());
                 row.put("failureReason", failureReason != null ? failureReason : "Unknown evaluation failure");
                 row.put("error", error);
                 row.put("billText", task.getBillText());
